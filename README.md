@@ -1,8 +1,9 @@
 # capl-lsp
 
 A small language server for Vector CAPL (`.can` / `.cin`), used by the
-[Zed CAPL extension](../zed-capl). It currently implements **go to definition**
-for CAPL functions, `testcase` and `testfunction` definitions.
+[Zed CAPL extension](https://github.com/chengysheng/zed-capl). It currently
+implements **go to definition** for CAPL functions, `testcase` / `testfunction`
+definitions, variables and enumeration members.
 
 ## What it does
 
@@ -28,9 +29,11 @@ for CAPL functions, `testcase` and `testfunction` definitions.
 - Text sync is full-document; unsaved editor content is always preferred over
   the copy on disk.
 
-It parses CAPL with the `tree-sitter-capl` grammar in `../tree-sitter-capl`
-(`src/parser.c`, compiled by `build.rs`; override the location with the
-`CAPL_GRAMMAR_SRC` environment variable).
+It parses CAPL with the [`tree-sitter-capl`](https://github.com/chengysheng/tree-sitter-capl)
+grammar. The generated parser (`parser.c` and the `tree_sitter/` headers) is
+vendored in `grammar/` and compiled by `build.rs`; after changing the grammar,
+refresh it with `scripts/sync-grammar.sh` (or point `CAPL_GRAMMAR_SRC` at
+another grammar `src` directory).
 
 ## Build and test
 
