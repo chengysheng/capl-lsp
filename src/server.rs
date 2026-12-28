@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use lsp_types::{GotoDefinitionParams, GotoDefinitionResponse, Location, Range};
 
-use crate::capl;
+use crate::capl::{self, Resolution};
 use crate::text::{
     byte_to_position, decode, normalize_key, path_to_uri, position_to_byte, uri_to_path,
 };
@@ -55,31 +55,35 @@ impl ServerState {
         let tree = capl::parse(&source)?;
 
         let byte_offset = position_to_byte(&source, position);
-        let name = capl::symbol_at(&tree, &source, byte_offset)?;
-
         let mut locations = Vec::new();
         let mut seen_locations: HashSet<String> = HashSet::new();
+
+        let lookup = match capl::resolve_at(&tree, &source, byte_offset)? {
+            Resolution::Local(ranges) => {
+                push_ranges(&key, &source, ranges, &mut locations, &mut seen_locations);
+                return (!locations.is_empty())
+                    .then_some(GotoDefinitionResponse::Array(locations));
+            }
+            Resolution::ExternalFunction(name) => Lookup::Function(name),
+            Resolution::ExternalVariable(name) => Lookup::Variable(name),
+        };
+
         let mut visited_files: HashSet<PathBuf> = HashSet::new();
         visited_files.insert(key.clone());
 
-        // 1. Definitions in the current file.
-        collect_matches(&key, &source, &name, &mut locations, &mut seen_locations);
-
-        // 2. Definitions in files referenced through #include (transitively).
-        if locations.is_empty() {
-            for (include_key, include_text) in include_closure(self, &key, &source) {
-                visited_files.insert(include_key.clone());
-                collect_matches(
-                    &include_key,
-                    &include_text,
-                    &name,
-                    &mut locations,
-                    &mut seen_locations,
-                );
-            }
+        // Definitions in files referenced through #include (transitively).
+        for (include_key, include_text) in include_closure(self, &key, &source) {
+            visited_files.insert(include_key.clone());
+            collect_matches(
+                &include_key,
+                &include_text,
+                &lookup,
+                &mut locations,
+                &mut seen_locations,
+            );
         }
 
-        // 3. Definitions anywhere in the workspace (or next to the file).
+        // Definitions anywhere in the workspace (or next to the file).
         if locations.is_empty() {
             if let Some(root) = self.scan_root(&key) {
                 for file in capl_files_under(&root) {
@@ -93,7 +97,7 @@ impl ServerState {
                     collect_matches(
                         &file_key,
                         &text,
-                        &name,
+                        &lookup,
                         &mut locations,
                         &mut seen_locations,
                     );
@@ -116,6 +120,12 @@ impl ServerState {
             _ => current.parent().map(Path::to_path_buf),
         }
     }
+}
+
+/// What to look for when searching included / workspace files.
+enum Lookup {
+    Function(String),
+    Variable(String),
 }
 
 /// Collects `#include` targets starting from `current_key`, recursively.
@@ -159,7 +169,7 @@ fn include_closure(
 fn collect_matches(
     path_key: &Path,
     source: &str,
-    name: &str,
+    lookup: &Lookup,
     locations: &mut Vec<Location>,
     seen: &mut HashSet<String>,
 ) {
@@ -169,21 +179,54 @@ fn collect_matches(
     let Some(uri) = path_to_uri(path_key) else {
         return;
     };
-    for def in capl::definitions(&tree, source) {
-        if def.name != name {
+    let (name, defs) = match lookup {
+        Lookup::Function(name) => (name, capl::definitions(&tree, source)),
+        Lookup::Variable(name) => {
+            let mut defs = capl::global_variables(&tree, source);
+            defs.extend(capl::enumerators(&tree, source));
+            (name, defs)
+        }
+    };
+    for def in defs {
+        if &def.name != name {
             continue;
         }
-        let range = Range::new(
-            byte_to_position(source, def.start_byte),
-            byte_to_position(source, def.end_byte),
-        );
-        let dedup_key = format!("{}:{:?}", uri.as_str(), range);
-        if seen.insert(dedup_key) {
-            locations.push(Location {
-                uri: uri.clone(),
-                range,
-            });
-        }
+        push_location(&uri, source, (def.start_byte, def.end_byte), locations, seen);
+    }
+}
+
+fn push_ranges(
+    path_key: &Path,
+    source: &str,
+    ranges: Vec<(usize, usize)>,
+    locations: &mut Vec<Location>,
+    seen: &mut HashSet<String>,
+) {
+    let Some(uri) = path_to_uri(path_key) else {
+        return;
+    };
+    for range in ranges {
+        push_location(&uri, source, range, locations, seen);
+    }
+}
+
+fn push_location(
+    uri: &lsp_types::Uri,
+    source: &str,
+    (start, end): (usize, usize),
+    locations: &mut Vec<Location>,
+    seen: &mut HashSet<String>,
+) {
+    let range = Range::new(
+        byte_to_position(source, start),
+        byte_to_position(source, end),
+    );
+    let dedup_key = format!("{}:{:?}", uri.as_str(), range);
+    if seen.insert(dedup_key) {
+        locations.push(Location {
+            uri: uri.clone(),
+            range,
+        });
     }
 }
 
@@ -254,6 +297,16 @@ mod tests {
         }
     }
 
+    fn pos_of(source: &str, line_needle: &str, word: &str) -> (u32, u32) {
+        let lines: Vec<&str> = source.split('\n').collect();
+        let line = lines
+            .iter()
+            .position(|line| line.contains(line_needle))
+            .unwrap();
+        let character = lines[line].find(word).unwrap();
+        (line as u32, character as u32)
+    }
+
     #[test]
     fn resolves_definition_across_includes_and_workspace() {
         let dir = std::env::temp_dir().join(format!("capl-lsp-test-{}", std::process::id()));
@@ -293,7 +346,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         // "void helper()" preceded by a GBK-encoded comment line ("// 你好").
-        let mut gbk_bytes = vec![b'/', b'/', 0xC4, 0xE3, 0xBA, 0xC3, b'\n'];
+        let mut gbk_bytes = vec![b'/', b'/', b' ', 0xC4, 0xE3, 0xBA, 0xC3, b'\n'];
         gbk_bytes.extend_from_slice(b"void gbk_helper()\n{\n}\n");
         std::fs::write(dir.join("gbk.cin"), &gbk_bytes).unwrap();
         let main_source = "void MainTest()\n{\n    gbk_helper();\n}\n";
@@ -305,6 +358,46 @@ mod tests {
 
         let response = state.goto_definition(definition_params(&main_uri, 2, 8));
         assert_eq!(location_paths(response), vec!["gbk.cin"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_local_and_cross_file_variables() {
+        let dir = std::env::temp_dir().join(format!("capl-lsp-var-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let main_source = "includes\n{\n    #include \"lib.cin\"\n}\n\nvoid MainTest()\n{\n    int local_value = g_shared + g_other;\n    write(\"%d\", local_value);\n}\n";
+        let lib_source = "variables\n{\n    int g_shared;\n}\n\nvoid lib_helper()\n{\n    g_shared = 1;\n}\n";
+        let other_source = "variables\n{\n    int g_other;\n}\n";
+        std::fs::write(dir.join("main.can"), main_source).unwrap();
+        std::fs::write(dir.join("lib.cin"), lib_source).unwrap();
+        std::fs::write(dir.join("other.cin"), other_source).unwrap();
+
+        let main_uri = path_to_uri(&dir.join("main.can")).unwrap();
+        let mut state = ServerState::new(Some(dir.clone()));
+        state.set_document(&main_uri, main_source.to_string());
+
+        // Global variable from the included file.
+        let (line, character) = pos_of(main_source, "int local_value", "g_shared");
+        let from_lib = state.goto_definition(definition_params(&main_uri, line, character));
+        assert_eq!(location_paths(from_lib), vec!["lib.cin"]);
+
+        // Global variable from another file in the workspace.
+        let (line, character) = pos_of(main_source, "int local_value", "g_other");
+        let from_other = state.goto_definition(definition_params(&main_uri, line, character));
+        assert_eq!(location_paths(from_other), vec!["other.cin"]);
+
+        // Local variable in the same file.
+        let (line, character) = pos_of(main_source, "write(", "local_value");
+        let response = state.goto_definition(definition_params(&main_uri, line, character));
+        let Some(GotoDefinitionResponse::Array(locations)) = response else {
+            panic!("expected a local definition, got {response:?}");
+        };
+        assert_eq!(location_paths(Some(GotoDefinitionResponse::Array(locations.clone()))), vec!["main.can"]);
+        let (decl_line, _) = pos_of(main_source, "int local_value", "local_value");
+        assert_eq!(locations[0].range.start.line, decl_line);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

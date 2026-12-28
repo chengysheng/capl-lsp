@@ -17,12 +17,22 @@ pub fn parse(source: &str) -> Option<Tree> {
     parser.parse(source, None)
 }
 
-/// A function-like definition (user function, test case or test function).
+/// A named definition (function, test case, global variable, enumerator).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Def {
     pub name: String,
     pub start_byte: usize,
     pub end_byte: usize,
+}
+
+fn push_def(node: Node, bytes: &[u8], out: &mut Vec<Def>) {
+    if let Ok(name) = node.utf8_text(bytes) {
+        out.push(Def {
+            name: name.to_string(),
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+        });
+    }
 }
 
 /// Collects all `function_definition`, `testcase` and `testfunction` names.
@@ -33,13 +43,7 @@ pub fn definitions(tree: &Tree, source: &str) -> Vec<Def> {
     while let Some(node) = stack.pop() {
         if matches!(node.kind(), "function_definition" | "testcase" | "testfunction") {
             if let Some(name_node) = node.child_by_field_name("name") {
-                if let Ok(name) = name_node.utf8_text(bytes) {
-                    out.push(Def {
-                        name: name.to_string(),
-                        start_byte: name_node.start_byte(),
-                        end_byte: name_node.end_byte(),
-                    });
-                }
+                push_def(name_node, bytes, &mut out);
             }
         }
         for i in (0..node.child_count()).rev() {
@@ -51,22 +55,282 @@ pub fn definitions(tree: &Tree, source: &str) -> Vec<Def> {
     out
 }
 
-/// Returns the symbol name if `byte_offset` points at (or right after) the name
-/// of a function call, or at the name of a function / test case definition.
-pub fn symbol_at(tree: &Tree, source: &str, byte_offset: usize) -> Option<String> {
-    let node = identifier_at(tree.root_node(), byte_offset)?;
-    let parent = node.parent()?;
-    let is_name = match parent.kind() {
-        "call_expression" => parent.child_by_field_name("function") == Some(node),
-        "function_definition" | "testcase" | "testfunction" => {
-            parent.child_by_field_name("name") == Some(node)
+/// Collects global variables declared directly in `variables { ... }` blocks
+/// (including variables declared together with a struct/enum definition).
+pub fn global_variables(tree: &Tree, source: &str) -> Vec<Def> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "variables_block" {
+            for i in 0..node.child_count() {
+                let Some(child) = node.child(i) else { continue };
+                match child.kind() {
+                    "declaration" => collect_declaration_names(child, bytes, &mut out),
+                    "struct_definition" | "enum_definition" => {
+                        if let Some(declarators) = child.child_by_field_name("declarators") {
+                            collect_declarator_names(declarators, bytes, &mut out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Do not descend further: local declarations, struct fields and
+            // nested definitions are not global variables.
+            continue;
         }
-        _ => false,
-    };
-    if !is_name {
+        for i in (0..node.child_count()).rev() {
+            if let Some(child) = node.child(i) {
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
+/// Collects all enumeration members (`enum Foo { A, B }`).
+pub fn enumerators(tree: &Tree, source: &str) -> Vec<Def> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "enumerator" {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                push_def(name_node, bytes, &mut out);
+            }
+        }
+        for i in (0..node.child_count()).rev() {
+            if let Some(child) = node.child(i) {
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
+fn collect_declaration_names(declaration: Node, bytes: &[u8], out: &mut Vec<Def>) {
+    for i in 0..declaration.child_count() {
+        let Some(child) = declaration.child(i) else { continue };
+        if child.kind() == "declarator_list" {
+            collect_declarator_names(child, bytes, out);
+        }
+    }
+}
+
+fn collect_declarator_names(declarator_list: Node, bytes: &[u8], out: &mut Vec<Def>) {
+    for i in 0..declarator_list.child_count() {
+        let Some(child) = declarator_list.child(i) else { continue };
+        if child.kind() == "declarator" {
+            if let Some(name_node) = child.child_by_field_name("name") {
+                push_def(name_node, bytes, out);
+            }
+        }
+    }
+}
+
+/// Result of resolving the identifier under the cursor within one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// Definition name ranges `(start_byte, end_byte)` in the current file.
+    Local(Vec<(usize, usize)>),
+    /// A function name without a definition in the current file.
+    ExternalFunction(String),
+    /// A variable / enumeration member name without a definition in the current file.
+    ExternalVariable(String),
+}
+
+/// Resolves the identifier at `byte_offset`: function calls and definitions,
+/// variable declarations and references (locals, parameters, globals,
+/// enumerators), and `testcase` / `testfunction` names.
+///
+/// Returns `None` when the cursor is not on a navigable symbol (types, field
+/// names, `@sysvar` / `$signal` paths, event arguments, ...).
+pub fn resolve_at(tree: &Tree, source: &str, byte_offset: usize) -> Option<Resolution> {
+    let bytes = source.as_bytes();
+    let node = identifier_at(tree.root_node(), byte_offset)?;
+    let range = (node.start_byte(), node.end_byte());
+    let name = node.utf8_text(bytes).ok()?.to_string();
+    let parent = node.parent()?;
+
+    match parent.kind() {
+        "call_expression" if parent.child_by_field_name("function") == Some(node) => {
+            let ranges: Vec<_> = definitions(tree, source)
+                .into_iter()
+                .filter(|def| def.name == name)
+                .map(|def| (def.start_byte, def.end_byte))
+                .collect();
+            if ranges.is_empty() {
+                Some(Resolution::ExternalFunction(name))
+            } else {
+                Some(Resolution::Local(ranges))
+            }
+        }
+        "function_definition" | "testcase" | "testfunction" | "parameter" | "declarator"
+        | "enumerator"
+            if parent.child_by_field_name("name") == Some(node) =>
+        {
+            Some(Resolution::Local(vec![range]))
+        }
+        "field_name" | "struct_type" | "enum_type" | "struct_definition" | "enum_definition"
+        | "symbol_path" | "scoped_identifier" | "qualified_name" | "event_argument"
+        | "message_name" | "diag_message_type" | "message_like_type" | "type_specifier"
+        | "associative_key_type" => None,
+        _ => resolve_variable_reference(tree, source, node, &name),
+    }
+}
+
+fn resolve_variable_reference(
+    tree: &Tree,
+    source: &str,
+    node: Node<'_>,
+    name: &str,
+) -> Option<Resolution> {
+    // Struct / message initializer designators like `{ x = 0.5, dlc = 8 }`
+    // name fields, not variables.
+    if is_initializer_designator(node) {
         return None;
     }
-    node.utf8_text(source.as_bytes()).ok().map(str::to_string)
+
+    let bytes = source.as_bytes();
+
+    // 1. Local scopes, innermost block first, then function parameters.
+    let mut ancestor = node.parent();
+    while let Some(current) = ancestor {
+        match current.kind() {
+            "compound_statement" => {
+                if let Some(range) =
+                    find_declaration_in_block(current, node.start_byte(), name, bytes)
+                {
+                    return Some(Resolution::Local(vec![range]));
+                }
+            }
+            "for_statement" => {
+                if let Some(initializer) = current.child_by_field_name("initializer") {
+                    if initializer.kind() == "declaration" {
+                        if let Some(range) =
+                            find_declarator_range(initializer, node.start_byte(), name, bytes)
+                        {
+                            return Some(Resolution::Local(vec![range]));
+                        }
+                    }
+                }
+            }
+            "function_definition" | "testcase" | "testfunction" => {
+                if let Some(parameters) = current.child_by_field_name("parameters") {
+                    if let Some(range) = find_parameter_range(parameters, name, bytes) {
+                        return Some(Resolution::Local(vec![range]));
+                    }
+                }
+            }
+            _ => {}
+        }
+        ancestor = current.parent();
+    }
+
+    // 2. Global variables declared in `variables { ... }` in this file.
+    if let Some(def) = global_variables(tree, source)
+        .into_iter()
+        .find(|def| def.name == name)
+    {
+        return Some(Resolution::Local(vec![(def.start_byte, def.end_byte)]));
+    }
+
+    // 3. Enumeration members defined in this file.
+    if let Some(def) = enumerators(tree, source)
+        .into_iter()
+        .find(|def| def.name == name)
+    {
+        return Some(Resolution::Local(vec![(def.start_byte, def.end_byte)]));
+    }
+
+    // 4. Search included / workspace files for global variables and enumerators.
+    Some(Resolution::ExternalVariable(name.to_string()))
+}
+
+fn is_initializer_designator(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() != "assignment_expression"
+        || parent.child_by_field_name("left") != Some(node)
+    {
+        return false;
+    }
+    matches!(
+        parent.parent().map(|grandparent| grandparent.kind()),
+        Some("initializer_list")
+    )
+}
+
+fn find_declaration_in_block(
+    block: Node<'_>,
+    before_byte: usize,
+    name: &str,
+    bytes: &[u8],
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for i in 0..block.child_count() {
+        let Some(child) = block.child(i) else { continue };
+        if child.kind() != "declaration" {
+            continue;
+        }
+        if let Some(range) = find_declarator_range(child, before_byte, name, bytes) {
+            if best.is_none_or(|(start, _)| range.0 > start) {
+                best = Some(range);
+            }
+        }
+    }
+    best
+}
+
+fn find_declarator_range(
+    declaration: Node<'_>,
+    before_byte: usize,
+    name: &str,
+    bytes: &[u8],
+) -> Option<(usize, usize)> {
+    for i in 0..declaration.child_count() {
+        let Some(list) = declaration.child(i) else { continue };
+        if list.kind() != "declarator_list" {
+            continue;
+        }
+        for j in 0..list.child_count() {
+            let Some(declarator) = list.child(j) else { continue };
+            if declarator.kind() != "declarator" {
+                continue;
+            }
+            let Some(name_node) = declarator.child_by_field_name("name") else {
+                continue;
+            };
+            if name_node.start_byte() >= before_byte {
+                continue;
+            }
+            if name_node.utf8_text(bytes).ok() == Some(name) {
+                return Some((name_node.start_byte(), name_node.end_byte()));
+            }
+        }
+    }
+    None
+}
+
+fn find_parameter_range(
+    parameter_list: Node<'_>,
+    name: &str,
+    bytes: &[u8],
+) -> Option<(usize, usize)> {
+    for i in 0..parameter_list.child_count() {
+        let Some(parameter) = parameter_list.child(i) else { continue };
+        if parameter.kind() != "parameter" {
+            continue;
+        }
+        let Some(name_node) = parameter.child_by_field_name("name") else {
+            continue;
+        };
+        if name_node.utf8_text(bytes).ok() == Some(name) {
+            return Some((name_node.start_byte(), name_node.end_byte()));
+        }
+    }
+    None
 }
 
 fn identifier_at(root: Node<'_>, offset: usize) -> Option<Node<'_>> {
@@ -185,15 +449,34 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = r#"
+variables
+{
+    int gValue = 1;
+    message 0x100 gMsg = {dlc = 8};
+    enum State
+    {
+        State_Off = 0,
+        State_On = 1
+    };
+}
+
 int Add(int a, int b)
 {
-    return a + b;
+    int local = a + gValue;
+    return local + b;
 }
 
 void MainTest()
 {
     int x = Add(1, 2);
-    Add(3, 4);
+    int gValue = 5;
+    gMsg.byte(0) = (byte)gValue;
+    gMsg.dlc = 8;
+    switch (State_On)
+    {
+        case State_Off:
+            break;
+    }
     write("x=%d", x);
 }
 
@@ -202,6 +485,19 @@ testcase TC_First()
     MainTest();
 }
 "#;
+
+    fn resolve(source: &str, needle: &str) -> Resolution {
+        let tree = parse(source).unwrap();
+        let offset = source.find(needle).unwrap();
+        resolve_at(&tree, source, offset).unwrap()
+    }
+
+    /// Byte range of word inside the first occurrence of anchor.
+    fn name_range(source: &str, anchor: &str, word: &str) -> (usize, usize) {
+        let base = source.find(anchor).unwrap();
+        let start = base + anchor.find(word).unwrap();
+        (start, start + word.len())
+    }
 
     #[test]
     fn finds_definitions() {
@@ -212,31 +508,139 @@ testcase TC_First()
     }
 
     #[test]
-    fn finds_called_function_name() {
+    fn finds_global_variables_and_enumerators() {
         let tree = parse(SAMPLE).unwrap();
-        let offset = SAMPLE.find("Add(3, 4)").unwrap() + 1;
-        assert_eq!(symbol_at(&tree, SAMPLE, offset).as_deref(), Some("Add"));
-        // Cursor right at the end of the name.
-        let end = SAMPLE.find("Add(3, 4)").unwrap() + 3;
-        assert_eq!(symbol_at(&tree, SAMPLE, end).as_deref(), Some("Add"));
+        let globals: Vec<String> = global_variables(&tree, SAMPLE)
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert_eq!(globals, vec!["gValue", "gMsg"]);
+        let members: Vec<String> = enumerators(&tree, SAMPLE)
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert_eq!(members, vec!["State_Off", "State_On"]);
     }
 
     #[test]
-    fn finds_testcase_call_and_definition() {
+    fn resolves_function_call_and_definition() {
+        // Call `Add(1, 2)` resolves to its definition in the same file.
+        let call = resolve(SAMPLE, "Add(1, 2)");
+        let def_range = name_range(SAMPLE, "Add(int a", "Add");
+        assert_eq!(call, Resolution::Local(vec![def_range]));
+
+        // Cursor right at the end of the call name.
         let tree = parse(SAMPLE).unwrap();
-        let call = SAMPLE.find("MainTest();").unwrap() + 2;
-        assert_eq!(symbol_at(&tree, SAMPLE, call).as_deref(), Some("MainTest"));
-        let def = SAMPLE.find("testcase TC_First").unwrap() + "testcase ".len() + 1;
-        assert_eq!(symbol_at(&tree, SAMPLE, def).as_deref(), Some("TC_First"));
+        let end = SAMPLE.find("Add(1, 2)").unwrap() + 3;
+        assert_eq!(resolve_at(&tree, SAMPLE, end), Some(call));
+
+        // Definition name resolves to itself; unknown call goes external.
+        assert_eq!(
+            resolve(SAMPLE, "MainTest()"),
+            Resolution::Local(vec![name_range(SAMPLE, "void MainTest", "MainTest")])
+        );
+        assert_eq!(
+            resolve(SAMPLE, "write(\"x=%d\""),
+            Resolution::ExternalFunction("write".to_string())
+        );
     }
 
     #[test]
-    fn ignores_non_call_identifiers() {
+    fn resolves_local_variable_and_parameter() {
+        // `local` usage in Add resolves to `int local`.
+        let local_ref = SAMPLE.rfind("return local").unwrap() + "return ".len();
         let tree = parse(SAMPLE).unwrap();
-        let variable = SAMPLE.find("int x").unwrap() + 4;
-        assert_eq!(symbol_at(&tree, SAMPLE, variable), None);
-        let call = SAMPLE.find("write(").unwrap() + 1;
-        assert_eq!(symbol_at(&tree, SAMPLE, call).as_deref(), Some("write"));
+        assert_eq!(
+            resolve_at(&tree, SAMPLE, local_ref),
+            Some(Resolution::Local(vec![name_range(SAMPLE, "local = a", "local")]))
+        );
+
+        // Parameter `b` usage resolves to the parameter name.
+        let param_ref = SAMPLE.find("+ b;").unwrap() + 2;
+        assert_eq!(
+            resolve_at(&tree, SAMPLE, param_ref),
+            Some(Resolution::Local(vec![name_range(SAMPLE, "int b)", "b")]))
+        );
+
+        // Cursor on the declaration name itself resolves to itself.
+        assert_eq!(
+            resolve(SAMPLE, "local = a"),
+            Resolution::Local(vec![name_range(SAMPLE, "local = a", "local")])
+        );
+    }
+
+    #[test]
+    fn resolves_global_variable_and_enum_member() {
+        // `gValue` in Add (no local yet) resolves to the global declaration.
+        let ref_in_add = SAMPLE.find("a + gValue").unwrap() + 4;
+        let tree = parse(SAMPLE).unwrap();
+        assert_eq!(
+            resolve_at(&tree, SAMPLE, ref_in_add),
+            Some(Resolution::Local(vec![name_range(SAMPLE, "gValue = 1", "gValue")]))
+        );
+
+        // A local variable declared before the reference shadows the global.
+        let use_local = SAMPLE.find("(byte)gValue").unwrap() + "(byte)".len();
+        assert_eq!(
+            resolve_at(&tree, SAMPLE, use_local),
+            Some(Resolution::Local(vec![name_range(SAMPLE, "gValue = 5", "gValue")]))
+        );
+
+        // Enumeration member usage resolves to the enumerator definition.
+        let state_use = SAMPLE.find("switch (State_On)").unwrap() + "switch (".len();
+        assert_eq!(
+            resolve_at(&tree, SAMPLE, state_use),
+            Some(Resolution::Local(vec![name_range(SAMPLE, "State_On = 1", "State_On")]))
+        );
+    }
+
+    #[test]
+    fn ignores_non_variable_identifiers() {
+        let tree = parse(SAMPLE).unwrap();
+        // Field names: `gMsg.dlc`, `gMsg.byte`.
+        let field = SAMPLE.find("dlc = 8;").unwrap();
+        assert_eq!(resolve_at(&tree, SAMPLE, field), None);
+        let selector = SAMPLE.find("byte(0) = (byte)").unwrap();
+        assert_eq!(resolve_at(&tree, SAMPLE, selector), None);
+        // Initializer designators: `{dlc = 8}`.
+        let designator = SAMPLE.find("dlc = 8}").unwrap();
+        assert_eq!(resolve_at(&tree, SAMPLE, designator), None);
+        // The variable before a field access still resolves.
+        let var = SAMPLE.find("gMsg.dlc").unwrap();
+        assert_eq!(
+            resolve_at(&tree, SAMPLE, var),
+            Some(Resolution::Local(vec![name_range(SAMPLE, "gMsg = {dlc", "gMsg")]))
+        );
+    }
+
+    #[test]
+    fn ignores_sysvar_signal_and_event_arguments() {
+        let source = r#"
+on message EngineData
+{
+    @sysvar::Demo::Counter = @this;
+    $LightState = $LightSwitch::OnOff;
+    write("%d", @Namespace::Param);
+}
+"#;
+        let tree = parse(source).unwrap();
+        for needle in ["Demo::Counter", "this;", "LightState =", "LightSwitch::OnOff", "Namespace::Param"] {
+            let offset = source.find(needle).unwrap() + 1;
+            assert_eq!(resolve_at(&tree, source, offset), None, "needle: {needle}");
+        }
+        let event_arg = source.find("EngineData").unwrap();
+        assert_eq!(resolve_at(&tree, source, event_arg), None);
+    }
+
+    #[test]
+    fn resolves_for_loop_declaration() {
+        let source = "void f()\n{\n    for (int i = 0; i < 3; i++)\n    {\n        write(\"%d\", i);\n    }\n}\n";
+        let tree = parse(source).unwrap();
+        let offset = source.rfind("i)").unwrap();
+        assert_eq!(
+            resolve_at(&tree, source, offset),
+            Some(Resolution::Local(vec![name_range(source, "i = 0", "i")]))
+        );
     }
 
     #[test]

@@ -17,15 +17,33 @@ const mainSource = [
   '',
   'void MainTest()',
   '{',
-  '    helper_from_lib();',
+  '    int local_value = g_shared + g_workspace_var;',
+  '    helper_from_lib(local_value);',
   '    helper_from_workspace();',
   '    missing_function();',
   '}',
   '',
 ].join('\n');
 writeFileSync(join(dir, 'main.can'), mainSource);
-writeFileSync(join(dir, 'lib.cin'), 'void helper_from_lib()\n{\n}\n');
-writeFileSync(join(dir, 'other.cin'), 'void helper_from_workspace()\n{\n}\n');
+writeFileSync(
+  join(dir, 'lib.cin'),
+  [
+    'variables',
+    '{',
+    '    int g_shared;',
+    '}',
+    '',
+    'void helper_from_lib(int value)',
+    '{',
+    '    g_shared = value;',
+    '}',
+    '',
+  ].join('\n'),
+);
+writeFileSync(
+  join(dir, 'other.cin'),
+  ['variables', '{', '    int g_workspace_var;', '}', '', 'void helper_from_workspace()', '{', '    g_workspace_var++;', '}', ''].join('\n'),
+);
 
 const mainUri = pathToFileURL(join(dir, 'main.can')).href;
 const proc = spawn(exe, [], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -98,34 +116,52 @@ const positionOf = (needle) => {
   const character = lines[line].indexOf(needle) + 1;
   return { line, character };
 };
+const positionIn = (lineNeedle, word) => {
+  const line = lines.findIndex((text) => text.includes(lineNeedle));
+  return { line, character: lines[line].indexOf(word) + 1 };
+};
+const definition = (position) =>
+  request('textDocument/definition', { textDocument: { uri: mainUri }, position });
+const baseName = (uri) => decodeURIComponent(uri).split('/').pop();
 
-let response = await request('textDocument/definition', {
-  textDocument: { uri: mainUri },
-  position: positionOf('helper_from_lib('),
-});
+let response = await definition(positionOf('helper_from_lib('));
 check(
   Array.isArray(response.result) && response.result.length === 1,
-  `included definition should return 1 location, got ${JSON.stringify(response)}`,
+  `included function should return 1 location, got ${JSON.stringify(response)}`,
 );
+check(baseName(response.result[0].uri) === 'lib.cin', `included function should point to lib.cin, got ${response.result[0].uri}`);
+
+response = await definition(positionOf('helper_from_workspace('));
 check(
-  decodeURIComponent(response.result[0].uri).endsWith('/lib.cin'),
-  `included definition should point to lib.cin, got ${response.result[0].uri}`,
+  Array.isArray(response.result) && baseName(response.result[0].uri) === 'other.cin',
+  `workspace function should point to other.cin, got ${JSON.stringify(response)}`,
 );
 
-response = await request('textDocument/definition', {
-  textDocument: { uri: mainUri },
-  position: positionOf('helper_from_workspace('),
-});
-check(
-  Array.isArray(response.result) && decodeURIComponent(response.result[0].uri).endsWith('/other.cin'),
-  `workspace definition should point to other.cin, got ${JSON.stringify(response)}`,
-);
-
-response = await request('textDocument/definition', {
-  textDocument: { uri: mainUri },
-  position: positionOf('missing_function('),
-});
+response = await definition(positionOf('missing_function('));
 check(response.result === null, `missing function should return null, got ${JSON.stringify(response)}`);
+
+// Variables: global from included file, global from workspace, local variable.
+response = await definition(positionIn('int local_value', 'g_shared'));
+check(
+  Array.isArray(response.result) && baseName(response.result[0].uri) === 'lib.cin',
+  `included variable should point to lib.cin, got ${JSON.stringify(response)}`,
+);
+
+response = await definition(positionIn('int local_value', 'g_workspace_var'));
+check(
+  Array.isArray(response.result) && baseName(response.result[0].uri) === 'other.cin',
+  `workspace variable should point to other.cin, got ${JSON.stringify(response)}`,
+);
+
+response = await definition(positionIn('helper_from_lib(local_value)', 'local_value'));
+check(
+  Array.isArray(response.result) && baseName(response.result[0].uri) === 'main.can',
+  `local variable should point to main.can, got ${JSON.stringify(response)}`,
+);
+check(
+  response.result[0].range.start.line === lines.findIndex((text) => text.includes('int local_value')),
+  `local variable should point to its declaration line, got ${JSON.stringify(response.result[0].range)}`,
+);
 
 await request('shutdown', null);
 notify('exit', null);
