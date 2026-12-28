@@ -12,7 +12,17 @@ for CAPL functions, `testcase` and `testfunction` definitions.
      the including file, transitively);
   3. definitions in any other `.can` / `.cin` file of the workspace (or of the
      file's directory when the file is outside the workspace root).
-- Also works when the cursor is on the name of a function / test case definition.
+- Variables resolve with CAPL scoping rules: local variables in enclosing
+  blocks (including `for (int i = ...)` declarations), function parameters,
+  then global variables from `variables { ... }` blocks, then enumeration
+  members (`enum`), and finally global variables / enumerators from included
+  and workspace files. Locals and parameters shadow globals; declarations must
+  appear before the reference.
+- Also works when the cursor is on the name of a function / test case /
+  variable / parameter / enumerator definition.
+- Not treated as references: struct/message field names (`msg.dlc`), selector
+  keywords (`msg.byte(0)`), initializer designators (`{ x = 0.5 }`), `@sysvar`
+  / `$signal` paths, event arguments and type names.
 - CAPL files saved as GBK (CANoe's `/*@!Encoding:936*/`) are decoded when read
   from disk, so definitions in GBK `.can`/`.cin` files resolve correctly.
 - Text sync is full-document; unsaved editor content is always preferred over
@@ -46,8 +56,9 @@ Install by copying `target/release/capl-lsp.exe` into a directory on `PATH`
 - Only `textDocument/definition` is implemented (no hover, completion,
   diagnostics or references yet).
 - Overloaded CAPL functions return all matching definitions as a location list.
-- Variables, structs, enums and messages are not indexed; only functions, test
-  cases and test functions.
+- Struct fields accessed through a variable (`point.x`) are not resolved to
+  their declaration (would need type inference); struct/enum type names and
+  message/DBC symbols are not jumping targets either.
 - The workspace scan is capped at 400 `.can`/`.cin` files and skips `.git`,
   `node_modules`, `target`, `local-corpus` and `grammars` directories.
 
