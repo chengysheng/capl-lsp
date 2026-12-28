@@ -1,0 +1,311 @@
+//! Resolution of "go to definition" requests.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use lsp_types::{GotoDefinitionParams, GotoDefinitionResponse, Location, Range};
+
+use crate::capl;
+use crate::text::{
+    byte_to_position, decode, normalize_key, path_to_uri, position_to_byte, uri_to_path,
+};
+
+const MAX_WORKSPACE_FILES: usize = 400;
+const SKIPPED_DIRS: &[&str] = &[".git", "node_modules", "target", "local-corpus", "grammars"];
+
+pub struct ServerState {
+    workspace_root: Option<PathBuf>,
+    documents: HashMap<PathBuf, String>,
+}
+
+impl ServerState {
+    pub fn new(workspace_root: Option<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.map(|root| normalize_key(&root)),
+            documents: HashMap::new(),
+        }
+    }
+
+    /// Stores the latest text of an open document (called on didOpen / didChange).
+    pub fn set_document(&mut self, uri: &lsp_types::Uri, text: String) {
+        if let Some(path) = uri_to_path(uri) {
+            self.documents.insert(normalize_key(&path), text);
+        }
+    }
+
+    pub fn close_document(&mut self, uri: &lsp_types::Uri) {
+        if let Some(path) = uri_to_path(uri) {
+            self.documents.remove(&normalize_key(&path));
+        }
+    }
+
+    fn text_for(&self, key: &Path) -> Option<String> {
+        if let Some(text) = self.documents.get(key) {
+            return Some(text.clone());
+        }
+        std::fs::read(key).ok().map(|bytes| decode(&bytes))
+    }
+
+    pub fn goto_definition(&self, params: GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
+        let position = params.text_document_position_params.position;
+        let uri = &params.text_document_position_params.text_document.uri;
+        let path = uri_to_path(uri)?;
+        let key = normalize_key(&path);
+        let source = self.text_for(&key)?;
+        let tree = capl::parse(&source)?;
+
+        let byte_offset = position_to_byte(&source, position);
+        let name = capl::symbol_at(&tree, &source, byte_offset)?;
+
+        let mut locations = Vec::new();
+        let mut seen_locations: HashSet<String> = HashSet::new();
+        let mut visited_files: HashSet<PathBuf> = HashSet::new();
+        visited_files.insert(key.clone());
+
+        // 1. Definitions in the current file.
+        collect_matches(&key, &source, &name, &mut locations, &mut seen_locations);
+
+        // 2. Definitions in files referenced through #include (transitively).
+        if locations.is_empty() {
+            for (include_key, include_text) in include_closure(self, &key, &source) {
+                visited_files.insert(include_key.clone());
+                collect_matches(
+                    &include_key,
+                    &include_text,
+                    &name,
+                    &mut locations,
+                    &mut seen_locations,
+                );
+            }
+        }
+
+        // 3. Definitions anywhere in the workspace (or next to the file).
+        if locations.is_empty() {
+            if let Some(root) = self.scan_root(&key) {
+                for file in capl_files_under(&root) {
+                    let file_key = normalize_key(&file);
+                    if !visited_files.insert(file_key.clone()) {
+                        continue;
+                    }
+                    let Some(text) = self.text_for(&file_key) else {
+                        continue;
+                    };
+                    collect_matches(
+                        &file_key,
+                        &text,
+                        &name,
+                        &mut locations,
+                        &mut seen_locations,
+                    );
+                }
+            }
+        }
+
+        if locations.is_empty() {
+            None
+        } else {
+            Some(GotoDefinitionResponse::Array(locations))
+        }
+    }
+
+    /// Directory to scan for sibling CAPL files: the workspace root when the
+    /// current file lives inside it, otherwise the directory of the file.
+    fn scan_root(&self, current: &Path) -> Option<PathBuf> {
+        match &self.workspace_root {
+            Some(root) if current.starts_with(root) => Some(root.clone()),
+            _ => current.parent().map(Path::to_path_buf),
+        }
+    }
+}
+
+/// Collects `#include` targets starting from `current_key`, recursively.
+fn include_closure(
+    state: &ServerState,
+    current_key: &Path,
+    current_source: &str,
+) -> Vec<(PathBuf, String)> {
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    visited.insert(current_key.to_path_buf());
+    let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
+    queue.push_back((current_key.to_path_buf(), current_source.to_string()));
+    let mut out = Vec::new();
+
+    while let Some((key, source)) = queue.pop_front() {
+        let Some(tree) = capl::parse(&source) else {
+            continue;
+        };
+        let Some(dir) = key.parent() else {
+            continue;
+        };
+        for include in capl::included_files(&tree, &source) {
+            let candidate = dir.join(&include);
+            if !candidate.is_file() {
+                continue;
+            }
+            let file_key = normalize_key(&candidate);
+            if !visited.insert(file_key.clone()) {
+                continue;
+            }
+            let Some(text) = state.text_for(&file_key) else {
+                continue;
+            };
+            out.push((file_key.clone(), text.clone()));
+            queue.push_back((file_key, text));
+        }
+    }
+    out
+}
+
+fn collect_matches(
+    path_key: &Path,
+    source: &str,
+    name: &str,
+    locations: &mut Vec<Location>,
+    seen: &mut HashSet<String>,
+) {
+    let Some(tree) = capl::parse(source) else {
+        return;
+    };
+    let Some(uri) = path_to_uri(path_key) else {
+        return;
+    };
+    for def in capl::definitions(&tree, source) {
+        if def.name != name {
+            continue;
+        }
+        let range = Range::new(
+            byte_to_position(source, def.start_byte),
+            byte_to_position(source, def.end_byte),
+        );
+        let dedup_key = format!("{}:{:?}", uri.as_str(), range);
+        if seen.insert(dedup_key) {
+            locations.push(Location {
+                uri: uri.clone(),
+                range,
+            });
+        }
+    }
+}
+
+fn capl_files_under(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if is_dir {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || SKIPPED_DIRS.iter().any(|skip| skip.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                stack.push(path);
+            } else if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
+                if ext.eq_ignore_ascii_case("can") || ext.eq_ignore_ascii_case("cin") {
+                    out.push(path);
+                    if out.len() >= MAX_WORKSPACE_FILES {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsp_types::GotoDefinitionParams;
+
+    fn definition_params(uri: &lsp_types::Uri, line: u32, character: u32) -> GotoDefinitionParams {
+        serde_json::from_value(serde_json::json!({
+            "textDocument": { "uri": uri.as_str() },
+            "position": { "line": line, "character": character }
+        }))
+        .unwrap()
+    }
+
+    fn location_paths(response: Option<GotoDefinitionResponse>) -> Vec<String> {
+        match response {
+            Some(GotoDefinitionResponse::Array(locations)) => locations
+                .into_iter()
+                .map(|location| {
+                    uri_to_path(&location.uri)
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect(),
+            Some(GotoDefinitionResponse::Scalar(location)) => vec![uri_to_path(&location.uri)
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()],
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_definition_across_includes_and_workspace() {
+        let dir = std::env::temp_dir().join(format!("capl-lsp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let main_source = "includes\n{\n    #include \"lib.cin\"\n}\n\nvoid MainTest()\n{\n    helper_from_lib();\n    helper_from_other();\n    missing_function();\n}\n";
+        let lib_source = "void helper_from_lib()\n{\n}\n";
+        let other_source = "void helper_from_other()\n{\n}\n";
+        std::fs::write(dir.join("main.can"), main_source).unwrap();
+        std::fs::write(dir.join("lib.cin"), lib_source).unwrap();
+        std::fs::write(dir.join("other.cin"), other_source).unwrap();
+
+        let main_uri = path_to_uri(&dir.join("main.can")).unwrap();
+        let mut state = ServerState::new(Some(dir.clone()));
+        state.set_document(&main_uri, main_source.to_string());
+
+        // helper_from_lib() on line 7 (0-based), inside the name.
+        let from_lib = state.goto_definition(definition_params(&main_uri, 7, 8));
+        assert_eq!(location_paths(from_lib), vec!["lib.cin"]);
+
+        // helper_from_other() on line 8 -> not included, found by workspace scan.
+        let from_other = state.goto_definition(definition_params(&main_uri, 8, 8));
+        assert_eq!(location_paths(from_other), vec!["other.cin"]);
+
+        // missing_function() on line 9 -> nothing.
+        let missing = state.goto_definition(definition_params(&main_uri, 9, 8));
+        assert!(missing.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_definition_on_disk_gbk_file() {
+        let dir = std::env::temp_dir().join(format!("capl-lsp-gbk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // "void helper()" preceded by a GBK-encoded comment line ("// 你好").
+        let mut gbk_bytes = vec![b'/', b'/', 0xC4, 0xE3, 0xBA, 0xC3, b'\n'];
+        gbk_bytes.extend_from_slice(b"void gbk_helper()\n{\n}\n");
+        std::fs::write(dir.join("gbk.cin"), &gbk_bytes).unwrap();
+        let main_source = "void MainTest()\n{\n    gbk_helper();\n}\n";
+        std::fs::write(dir.join("main.can"), main_source).unwrap();
+
+        let main_uri = path_to_uri(&dir.join("main.can")).unwrap();
+        let mut state = ServerState::new(Some(dir.clone()));
+        state.set_document(&main_uri, main_source.to_string());
+
+        let response = state.goto_definition(definition_params(&main_uri, 2, 8));
+        assert_eq!(location_paths(response), vec!["gbk.cin"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
