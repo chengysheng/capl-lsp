@@ -11,14 +11,19 @@ definitions, variables and enumeration members.
   1. definitions in the same file;
   2. definitions in files referenced by `#include "..."` (resolved relative to
      the including file, transitively);
-  3. definitions in any other `.can` / `.cin` file of the workspace (or of the
+  3. for files that are themselves included by other files (typically `.cin`):
+     the include program they belong to — the nearest file that (transitively)
+     `#include`s the current file, together with everything that file includes.
+     This picks the right definition when several programs in the workspace
+     define the same name;
+  4. definitions in any other `.can` / `.cin` file of the workspace (or of the
      file's directory when the file is outside the workspace root).
 - Variables resolve with CAPL scoping rules: local variables in enclosing
   blocks (including `for (int i = ...)` declarations), function parameters,
   then global variables from `variables { ... }` blocks, then enumeration
   members (`enum`), and finally global variables / enumerators from included
-  and workspace files. Locals and parameters shadow globals; declarations must
-  appear before the reference.
+  files, the include program, and the rest of the workspace. Locals and
+  parameters shadow globals; declarations must appear before the reference.
 - Also works when the cursor is on the name of a function / test case /
   variable / parameter / enumerator definition.
 - Not treated as references: struct/message field names (`msg.dlc`), selector

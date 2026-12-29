@@ -71,7 +71,7 @@ impl ServerState {
         let mut visited_files: HashSet<PathBuf> = HashSet::new();
         visited_files.insert(key.clone());
 
-        // Definitions in files referenced through #include (transitively).
+        // 1. Definitions in files referenced through #include (transitively).
         for (include_key, include_text) in include_closure(self, &key, &source) {
             visited_files.insert(include_key.clone());
             collect_matches(
@@ -83,21 +83,47 @@ impl ServerState {
             );
         }
 
-        // Definitions anywhere in the workspace (or next to the file).
+        // 2. Definitions in the CAPL program the file belongs to: every
+        // workspace file that (transitively) includes the current file is
+        // searched together with its own #include closure. This picks the
+        // right definition when several programs in the workspace define the
+        // same name (for example when editing a shared `.cin` file).
+        if locations.is_empty() {
+            if let Some(root) = self.scan_root(&key) {
+                let (forward, reverse) = self.build_include_graph(&root);
+                for includer in includers_of(&reverse, &key) {
+                    self.collect_from_file(
+                        &includer,
+                        &lookup,
+                        &mut visited_files,
+                        &mut locations,
+                        &mut seen_locations,
+                    );
+                    for sibling in forward_closure(&forward, &includer) {
+                        self.collect_from_file(
+                            &sibling,
+                            &lookup,
+                            &mut visited_files,
+                            &mut locations,
+                            &mut seen_locations,
+                        );
+                    }
+                    if !locations.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback: any other .can/.cin file under the scan root.
         if locations.is_empty() {
             if let Some(root) = self.scan_root(&key) {
                 for file in capl_files_under(&root) {
                     let file_key = normalize_key(&file);
-                    if !visited_files.insert(file_key.clone()) {
-                        continue;
-                    }
-                    let Some(text) = self.text_for(&file_key) else {
-                        continue;
-                    };
-                    collect_matches(
+                    self.collect_from_file(
                         &file_key,
-                        &text,
                         &lookup,
+                        &mut visited_files,
                         &mut locations,
                         &mut seen_locations,
                     );
@@ -110,6 +136,56 @@ impl ServerState {
         } else {
             Some(GotoDefinitionResponse::Array(locations))
         }
+    }
+
+    fn collect_from_file(
+        &self,
+        file_key: &Path,
+        lookup: &Lookup,
+        visited: &mut HashSet<PathBuf>,
+        locations: &mut Vec<Location>,
+        seen: &mut HashSet<String>,
+    ) {
+        if !visited.insert(file_key.to_path_buf()) {
+            return;
+        }
+        let Some(text) = self.text_for(file_key) else {
+            return;
+        };
+        collect_matches(file_key, &text, lookup, locations, seen);
+    }
+
+    /// Direct `#include` edges between the CAPL files under `root`:
+    /// `(forward, reverse)` adjacency maps.
+    fn build_include_graph(
+        &self,
+        root: &Path,
+    ) -> (HashMap<PathBuf, Vec<PathBuf>>, HashMap<PathBuf, Vec<PathBuf>>) {
+        let mut forward: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        let mut reverse: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        for file in capl_files_under(root) {
+            let key = normalize_key(&file);
+            forward.entry(key.clone()).or_default();
+            let Some(text) = self.text_for(&key) else {
+                continue;
+            };
+            let Some(tree) = capl::parse(&text) else {
+                continue;
+            };
+            let Some(dir) = key.parent() else {
+                continue;
+            };
+            for include in capl::included_files(&tree, &text) {
+                let candidate = dir.join(&include);
+                if !candidate.is_file() {
+                    continue;
+                }
+                let include_key = normalize_key(&candidate);
+                forward.entry(key.clone()).or_default().push(include_key.clone());
+                reverse.entry(include_key).or_default().push(key.clone());
+            }
+        }
+        (forward, reverse)
     }
 
     /// Directory to scan for sibling CAPL files: the workspace root when the
@@ -161,6 +237,38 @@ fn include_closure(
             };
             out.push((file_key.clone(), text.clone()));
             queue.push_back((file_key, text));
+        }
+    }
+    out
+}
+
+/// Files reachable from `start` through `#include` edges (excluding `start`).
+fn forward_closure(forward: &HashMap<PathBuf, Vec<PathBuf>>, start: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::from([start.to_path_buf()]);
+    let mut queue: VecDeque<PathBuf> = VecDeque::from([start.to_path_buf()]);
+    while let Some(file) = queue.pop_front() {
+        for next in forward.get(&file).into_iter().flatten() {
+            if seen.insert(next.clone()) {
+                out.push(next.clone());
+                queue.push_back(next.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Files that (transitively) include `current`, nearest first.
+fn includers_of(reverse: &HashMap<PathBuf, Vec<PathBuf>>, current: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::from([current.to_path_buf()]);
+    let mut queue: VecDeque<PathBuf> = VecDeque::from([current.to_path_buf()]);
+    while let Some(file) = queue.pop_front() {
+        for includer in reverse.get(&file).into_iter().flatten() {
+            if seen.insert(includer.clone()) {
+                out.push(includer.clone());
+                queue.push_back(includer.clone());
+            }
         }
     }
     out
@@ -358,6 +466,43 @@ mod tests {
 
         let response = state.goto_definition(definition_params(&main_uri, 2, 8));
         assert_eq!(location_paths(response), vec!["gbk.cin"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefers_definitions_from_the_same_include_program() {
+        let dir = std::env::temp_dir().join(format!("capl-lsp-program-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Program A: a.can includes a_part.cin and a_helper.cin.
+        let a_can = "includes\n{\n    #include \"a_part.cin\"\n    #include \"a_helper.cin\"\n}\n";
+        let a_part = "void part_user()\n{\n    helper();\n    g_shared_var = 1;\n}\n";
+        let a_helper = "variables\n{\n    int g_shared_var;\n}\n\nvoid helper()\n{\n}\n";
+        // Program B: b.can includes b_helper.cin, which defines the same names.
+        let b_can = "includes\n{\n    #include \"b_helper.cin\"\n}\n";
+        let b_helper = "variables\n{\n    int g_shared_var;\n}\n\nvoid helper()\n{\n}\n";
+        std::fs::write(dir.join("a.can"), a_can).unwrap();
+        std::fs::write(dir.join("a_part.cin"), a_part).unwrap();
+        std::fs::write(dir.join("a_helper.cin"), a_helper).unwrap();
+        std::fs::write(dir.join("b.can"), b_can).unwrap();
+        std::fs::write(dir.join("b_helper.cin"), b_helper).unwrap();
+
+        let a_part_uri = path_to_uri(&dir.join("a_part.cin")).unwrap();
+        let mut state = ServerState::new(Some(dir.clone()));
+        state.set_document(&a_part_uri, a_part.to_string());
+
+        // helper() and g_shared_var exist in both a_helper.cin and
+        // b_helper.cin; only a_helper.cin is part of a_part.cin's include
+        // program, so the jump must resolve to it uniquely.
+        let (line, character) = pos_of(a_part, "helper();", "helper");
+        let response = state.goto_definition(definition_params(&a_part_uri, line, character));
+        assert_eq!(location_paths(response), vec!["a_helper.cin"]);
+
+        let (line, character) = pos_of(a_part, "g_shared_var = 1;", "g_shared_var");
+        let response = state.goto_definition(definition_params(&a_part_uri, line, character));
+        assert_eq!(location_paths(response), vec!["a_helper.cin"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
